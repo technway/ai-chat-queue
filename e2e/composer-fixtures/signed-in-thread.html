@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Sanitized signed-in thread</title></head>
+<body><main>
+<ol id="messages"></ol>
+<div data-map-composer-conversation="local-chatgpt:sanitized">
+<form data-chatgpt-composer data-composer-placement="thread" data-thread-find-composer="true">
+<div data-above-composer-portal="true"></div>
+<input type="file" hidden aria-label="Attach files" multiple>
+<fieldset><div data-composer-body>
+<div data-composer-attachments hidden></div>
+<div data-composer-input>
+<!-- biome-ignore lint/a11y/useSemanticElements: Mirrors the supplied ProseMirror markup. -->
+<div contenteditable="true" aria-multiline="true" role="textbox" tabindex="0" class="ProseMirror" data-composer-markdown aria-label="Ask ChatGPT"><p data-empty-paragraph="true" data-placeholder="Ask ChatGPT"><br class="ProseMirror-trailingBreak"></p></div>
+</div>
+<div data-composer-trailing-controls="true">
+<button type="button" aria-busy="false" aria-label="Dictate">Dictate</button>
+<button type="button" data-fixture-primary aria-label="Start Voice">Voice</button>
+</div>
+<div hidden><button type="button" data-fixture-stop>Stop</button></div>
+</div></fieldset>
+</form></div>
+<button id="finish" type="button">Finish</button>
+<button id="generate" type="button">Generate</button>
+<button id="approve" type="button">Await approval</button>
+<button id="fail" type="button">Fail</button>
+<div data-testid="tool-approval" hidden>Approval required</div>
+<div data-testid="conversation-turn-error-message" id="error" hidden>Turn failed</div>
+</main></body></html>

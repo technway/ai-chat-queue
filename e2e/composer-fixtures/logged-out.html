@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Sanitized logged-out composer</title></head>
+<body><main>
+<ol id="messages"></ol>
+<form data-mobile-composer data-logged-out>
+<textarea id="mobile-composer-prompt"></textarea>
+<div data-composer-attachments data-visible-attachments="0"></div>
+<input type="file" hidden>
+<button type="submit" data-composer-submit aria-label="Send message" aria-disabled="true">Send</button>
+<div hidden><button type="button" data-testid="stop-button">Stop</button><span aria-busy="true">Loading</span><div data-testid="conversation-turn-error-message">Error</div></div>
+</form>
+<button id="finish" type="button">Finish</button>
+<button id="generate" type="button">Generate</button>
+<button id="approve" type="button">Await approval</button>
+<button id="fail" type="button">Fail</button>
+<div data-testid="tool-approval" hidden>Approval required</div>
+<div data-testid="conversation-turn-error-message" id="error" hidden>Turn failed</div>
+</main></body></html>

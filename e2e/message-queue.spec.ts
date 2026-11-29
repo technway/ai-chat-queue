@@ -549,50 +549,37 @@ test("does not move a provisional queue when the user opens another chat", async
   ]);
 });
 
-test("keeps a queued message pending when ChatGPT ignores the send click", async ({
+test("retains uncertain sends without retrying when another turn completes", async ({
   page,
 }) => {
   await openFakeChatGpt(page);
   await startGenerating(page);
-  await queueMessage(page, "Retry ignored send");
+  await queueMessage(page, "Uncertain send");
   await page.getByTestId("send-button").evaluate((button) => {
     button.dataset.ignoreClicks = "true";
   });
-
   await page.getByTestId("fake-finish-generating").click();
-
-  await expect(queueItems(page).getByTestId("queue-item-preview")).toHaveText([
-    "Retry ignored send",
-  ]);
-  await expect(queueItems(page)).toHaveAttribute("data-status", "pending");
-  await expect(page.locator("#sent-messages li")).toHaveCount(0);
-
+  await expect(queueItems(page)).toHaveAttribute("data-status", "failed");
   await page.getByTestId("send-button").evaluate((button) => {
     delete button.dataset.ignoreClicks;
   });
   await page.getByTestId("fake-start-generating").click();
   await page.getByTestId("fake-finish-generating").click();
-
-  await expect(page.locator("#sent-messages li")).toHaveText([
-    "Retry ignored send",
-  ]);
-  await expect(queuePanel(page)).toHaveCount(0);
+  await expect(page.locator("#sent-messages li")).toHaveCount(0);
+  await expect(queueItems(page)).toContainText("Uncertain send");
 });
 
-test("sends after generation when the active-turn selector is missed", async ({
+test("does not infer a completed turn from an enabled Send control alone", async ({
   page,
 }) => {
   await openFakeChatGpt(page);
   await startGenerating(page);
   await page.getByTestId("stop-button").evaluate((button) => button.remove());
-
-  await queueMessage(page, "Send despite selector drift");
+  await queueMessage(page, "Wait for an observed turn");
   await page.getByTestId("fake-finish-generating").click();
-
-  await expect(page.locator("#sent-messages li")).toHaveText([
-    "Send despite selector drift",
-  ]);
-  await expect(queuePanel(page)).toHaveCount(0);
+  await page.waitForTimeout(250);
+  await expect(page.locator("#sent-messages li")).toHaveCount(0);
+  await expect(queueItems(page)).toContainText("Wait for an observed turn");
 });
 
 test("keeps ChatGPT's native Enter behavior unchanged while generating", async ({

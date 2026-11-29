@@ -142,7 +142,14 @@ export const chatGptProvider: Provider = {
     return new ChatGptAdapter({ root });
   },
   createComposer(root) {
-    return new ChatGptComposerAdapter(root);
+    return new ChatGptComposerAdapter(root, undefined, (previous, next) => {
+      const previousScope = getQueueScope(new URL(previous), root);
+      const nextScope = getQueueScope(new URL(next), root);
+      return (
+        previousScope === nextScope ||
+        isQueueScopePromotion(previousScope, nextScope)
+      );
+    });
   },
   getQueueScope,
   isPersistentQueueScope(scope) {

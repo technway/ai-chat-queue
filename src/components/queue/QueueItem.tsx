@@ -4,6 +4,7 @@ import {
   Check,
   GripVertical,
   Pencil,
+  RotateCcw,
   Trash2,
   X,
 } from "lucide-react";
@@ -22,7 +23,7 @@ const STATUS_LABELS = {
   pending: "Queued",
   sending: "Sending",
   sent: "Sent",
-  failed: "Needs attention",
+  failed: "Check whether this was sent",
 } as const;
 
 function captureItemPositions(list: HTMLElement): Map<string, number> {
@@ -91,6 +92,8 @@ export interface QueueItemProps {
   readonly onEditCancel: () => void;
   readonly onEdit: (id: string, content: string) => boolean;
   readonly onRemove: (id: string) => void;
+  readonly onMarkSent?: (id: string) => void;
+  readonly onRetry?: (id: string) => void;
 }
 
 export function QueueItem({
@@ -109,6 +112,8 @@ export function QueueItem({
   onEditCancel,
   onEdit,
   onRemove,
+  onMarkSent,
+  onRetry,
 }: QueueItemProps) {
   const [draft, setDraft] = useState(item.content);
   const [error, setError] = useState<string | null>(null);
@@ -318,6 +323,26 @@ export function QueueItem({
           </p>
           <QueueStatus status={item.status} label={statusLabel} />
           <div className="flex items-center gap-px opacity-75 transition-opacity group-hover/item:opacity-100 group-focus-within/item:opacity-100 max-[560px]:opacity-100">
+            {item.status === "failed" && onRetry ? (
+              <QueueIconButton
+                type="button"
+                aria-label={`Retry queued message ${position}`}
+                title="Retry only if this message was not delivered"
+                onClick={() => onRetry(item.id)}
+              >
+                <RotateCcw {...iconProps} />
+              </QueueIconButton>
+            ) : null}
+            {item.status === "failed" && onMarkSent ? (
+              <QueueIconButton
+                type="button"
+                aria-label={`Mark queued message ${position} as sent`}
+                title="Already sent? Mark as sent and remove from queue"
+                onClick={() => onMarkSent(item.id)}
+              >
+                <Check {...iconProps} />
+              </QueueIconButton>
+            ) : null}
             <QueueIconButton
               type="button"
               disabled={!canMoveUp}
@@ -355,6 +380,15 @@ export function QueueItem({
               <Trash2 {...iconProps} />
             </QueueIconButton>
           </div>
+          {item.status === "failed" ? (
+            <p
+              className="[grid-column:2_/-1] m-0 pb-1 text-[12px] text-queue-text-muted"
+              data-testid="queue-delivery-help"
+            >
+              If this message appears in the chat, choose Mark as sent (✓).
+              Otherwise, choose Retry (↻).
+            </p>
+          ) : null}
         </>
       )}
       <span id={itemHelpId} className="sr-only">

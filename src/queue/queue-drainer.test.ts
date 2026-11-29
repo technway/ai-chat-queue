@@ -279,4 +279,155 @@ describe("QueueDrainer", () => {
     expect(sender.send).not.toHaveBeenCalled();
     expect(queue.getState().counts.pending).toBe(1);
   });
+  it("retains an uncertain attempt and blocks later automatic sends", async () => {
+    const queue = createQueue();
+    queue.enqueue("May already be accepted");
+    queue.enqueue("Must not overtake it");
+    const sender = { send: vi.fn(() => "uncertain" as const) };
+    const drainer = new QueueDrainer({ queue, sender });
+    await drainer.drainNext();
+    drainer.markGenerating();
+    drainer.resume();
+    await drainer.drainNext();
+    expect(queue.getState().counts.failed).toBe(1);
+    expect(queue.getState().counts.pending).toBe(1);
+    expect(sender.send).toHaveBeenCalledOnce();
+    // A reload or conversation promotion cannot bypass the failure barrier.
+    drainer.reset();
+    await drainer.drainNext();
+    expect(sender.send).toHaveBeenCalledOnce();
+  });
+  it("settles late acceptance and continues without retrying the accepted item", async () => {
+    const queue = createQueue();
+    const first = queue.enqueue("Slow acceptance");
+    queue.enqueue("Next message");
+    let accepted = false;
+    const sender = {
+      send: vi
+        .fn<() => QueueSendResult>()
+        .mockReturnValueOnce("uncertain")
+        .mockReturnValue("sent"),
+      acknowledge: vi.fn(() => accepted),
+    };
+    const drainer = new QueueDrainer({ queue, sender });
+    await drainer.drainNext();
+    accepted = true;
+    drainer.markGenerating();
+    drainer.reconcile();
+    expect(queue.getState().items[0]).toEqual({ ...first, status: "sent" });
+    await drainer.drainNext();
+    expect(sender.send.mock.calls).toEqual([
+      ["Slow acceptance"],
+      ["Next message"],
+    ]);
+    expect(queue.getState().counts.sent).toBe(2);
+  });
+
+  it.each(["removed", "confirmed"])(
+    "unblocks after a failed item is %s",
+    async (resolution) => {
+      const queue = createQueue();
+      const first = queue.enqueue("Review this");
+      queue.enqueue("Continue");
+      const sender = {
+        send: vi
+          .fn<() => QueueSendResult>()
+          .mockReturnValueOnce("uncertain")
+          .mockReturnValue("sent"),
+        forgetSend: vi.fn(),
+      };
+      const drainer = new QueueDrainer({ queue, sender });
+      await drainer.drainNext();
+      if (resolution === "removed") queue.remove(first.id);
+      else queue.markSent(first.id);
+      drainer.reconcile();
+      drainer.resume();
+      await drainer.drainNext();
+      expect(sender.forgetSend).toHaveBeenCalledWith("Review this");
+      expect(sender.send.mock.calls).toEqual([["Review this"], ["Continue"]]);
+    },
+  );
+  it("confirms a restored interrupted send using its saved evidence", () => {
+    const evidence = {
+      matchingMessages: 2,
+      conversationUrl: "https://chatgpt.com/c/test",
+    };
+    const queue = new QueueService(
+      new MessageQueue({
+        initialItems: [
+          {
+            id: "delivered",
+            content: "Already delivered",
+            createdAt: 1,
+            status: "failed",
+            sendEvidence: evidence,
+          },
+          { id: "next", content: "Next", createdAt: 2, status: "pending" },
+        ],
+      }),
+    );
+    const sender = {
+      send: vi.fn(() => "sent" as const),
+      acknowledge: vi.fn(() => true),
+    };
+    const drainer = new QueueDrainer({ queue, sender });
+    drainer.reconcile();
+    expect(sender.acknowledge).toHaveBeenCalledWith(
+      "Already delivered",
+      evidence,
+    );
+    expect(queue.getState().items[0]?.status).toBe("sent");
+    expect(queue.getState().items[1]?.status).toBe("pending");
+    expect(sender.send).not.toHaveBeenCalled();
+  });
+
+  it("persists send evidence before dispatching the page submission", async () => {
+    const queue = createQueue();
+    const item = queue.enqueue("Record before click");
+    const evidence = {
+      matchingMessages: 0,
+      conversationUrl: "https://chatgpt.com/c/test",
+    };
+    let persisted = false;
+    const sender = {
+      send: vi.fn(
+        async (
+          _content: string,
+          _guard?: () => boolean,
+          record?: import("../message-sender").RecordSendAttempt,
+        ) => {
+          await record?.(evidence);
+          expect(persisted).toBe(true);
+          expect(queue.getState().items[0]?.sendEvidence).toEqual(evidence);
+          return "uncertain" as const;
+        },
+      ),
+    };
+    const drainer = new QueueDrainer({
+      queue,
+      sender,
+      persistAttempt: async () => {
+        persisted = true;
+      },
+    });
+    await drainer.drainNext();
+    expect(queue.getState().items[0]).toEqual({
+      ...item,
+      status: "failed",
+      sendEvidence: evidence,
+    });
+  });
+  it("checks final acceptance before showing an unconfirmed-send warning", async () => {
+    const queue = createQueue();
+    queue.enqueue("Already accepted");
+    const sender = {
+      send: vi.fn(() => "uncertain" as const),
+      acknowledge: vi.fn(() => true),
+    };
+    const drainer = new QueueDrainer({ queue, sender });
+    await drainer.drainNext();
+    expect(queue.getState().counts.failed).toBe(0);
+    expect(queue.getState().counts.sent).toBe(1);
+    expect(sender.send).toHaveBeenCalledOnce();
+  });
 });

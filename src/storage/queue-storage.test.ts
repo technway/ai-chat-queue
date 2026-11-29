@@ -49,7 +49,7 @@ describe("QueueStorage", () => {
     await expect(new QueueStorage(item).load()).resolves.toEqual({
       items: [
         { id: "pending", content: "First", createdAt: 1, status: "pending" },
-        { id: "sending", content: "Retry", createdAt: 2, status: "pending" },
+        { id: "sending", content: "Retry", createdAt: 2, status: "failed" },
         {
           id: "failed",
           content: "Keep failed",
@@ -226,6 +226,46 @@ describe("QueueStorage", () => {
     );
     expect(getQueueStorageKey("chatgpt", "conversation:chat-1")).not.toBe(
       getQueueStorageKey("claude", "conversation:chat-1"),
+    );
+  });
+  it("preserves confirmation evidence across a reload during submission", async () => {
+    const evidence = {
+      matchingMessages: 1,
+      conversationUrl: "https://chatgpt.com/c/test",
+    };
+    const item = createItem({
+      schemaVersion: 2,
+      items: [
+        {
+          id: "sending",
+          content: "Delivered",
+          createdAt: 1,
+          status: "sending",
+          sendEvidence: evidence,
+        },
+      ],
+    });
+    const snapshot = await new QueueStorage(item).load();
+    expect(snapshot.items[0]).toEqual({
+      id: "sending",
+      content: "Delivered",
+      createdAt: 1,
+      status: "failed",
+      sendEvidence: evidence,
+    });
+  });
+
+  it("refuses submission when saving its confirmation evidence fails", async () => {
+    const item = createItem(null);
+    item.setValue.mockRejectedValue(new Error("Storage full"));
+    const queueStorage = new QueueStorage(item);
+    queueStorage.save(
+      createState(),
+      { autoSend: true, paused: false },
+      { collapsed: false },
+    );
+    await expect(queueStorage.flushBeforeSend()).rejects.toThrow(
+      "Storage full",
     );
   });
 });

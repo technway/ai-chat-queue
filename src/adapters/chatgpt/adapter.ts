@@ -26,6 +26,10 @@ const OBSERVER_OPTIONS: MutationObserverInit = {
   childList: true,
   attributes: true,
   attributeFilter: [
+    "aria-busy",
+    "data-testid",
+    "aria-label",
+    "contenteditable",
     "disabled",
     "aria-disabled",
     "aria-hidden",

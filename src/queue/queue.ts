@@ -1,3 +1,4 @@
+import type { SendAttemptEvidence } from "../message-sender";
 import type {
   MessageQueueOptions,
   QueueItem,
@@ -17,8 +18,17 @@ function createQueueItem(
   content: string,
   createdAt: number,
   status: QueueItemStatus,
+  sendEvidence?: SendAttemptEvidence,
 ): QueueItem {
-  return Object.freeze({ id, content, createdAt, status });
+  return Object.freeze({
+    id,
+    content,
+    createdAt,
+    status,
+    ...(sendEvidence
+      ? { sendEvidence: Object.freeze({ ...sendEvidence }) }
+      : {}),
+  });
 }
 
 function copyQueueItems(items: readonly QueueItem[]): QueueItem[] {
@@ -34,7 +44,13 @@ function copyQueueItems(items: readonly QueueItem[]): QueueItem[] {
     }
 
     ids.add(item.id);
-    return createQueueItem(item.id, item.content, item.createdAt, item.status);
+    return createQueueItem(
+      item.id,
+      item.content,
+      item.createdAt,
+      item.status,
+      item.sendEvidence,
+    );
   });
 }
 
@@ -136,9 +152,30 @@ export class MessageQueue {
       item.content,
       item.createdAt,
       status,
+      status === "pending" ? undefined : item.sendEvidence,
     );
     this.items[index] = updatedItem;
     return updatedItem;
+  }
+
+  recordAttempt(
+    id: string,
+    evidence: SendAttemptEvidence,
+  ): QueueItem | undefined {
+    const index = this.items.findIndex(
+      (item) => item.id === id && item.status === "sending",
+    );
+    const item = this.items[index];
+    if (!item) return undefined;
+    const updated = createQueueItem(
+      item.id,
+      item.content,
+      item.createdAt,
+      item.status,
+      evidence,
+    );
+    this.items[index] = updated;
+    return updated;
   }
 
   updateContent(id: string, content: string): QueueItem | undefined {

@@ -1,3 +1,4 @@
+import type { SendAttemptEvidence } from "../message-sender";
 import { MessageQueue } from "./queue";
 import type { QueueItem, QueueItemStatus, QueueState } from "./queue.types";
 
@@ -208,6 +209,15 @@ export class QueueService {
   claimNextPending(): QueueItem | undefined {
     const item = this.queue.getNextPending();
     return item ? this.updateStatus(item.id, "sending") : undefined;
+  }
+
+  recordAttempt(
+    id: string,
+    evidence: SendAttemptEvidence,
+  ): QueueItem | undefined {
+    const item = this.queue.recordAttempt(id, evidence);
+    if (item) this.publish("status-changed", item);
+    return item;
   }
 
   markPending(id: string): QueueItem | undefined {

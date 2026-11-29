@@ -6,7 +6,6 @@ import { QueuePanel } from "../components/queue/QueuePanel";
 import "../styles/tailwind.css";
 import { QueueActionIntegration } from "../integrations/queue-action";
 import { placeQueueButton } from "../integrations/queue-button-placement";
-import { hasSameMessageContent } from "../message-content";
 import type { GenerationState, Provider } from "../providers/provider";
 import { providerRegistry } from "../providers/registry";
 import { MessageQueue } from "../queue/queue";
@@ -84,7 +83,9 @@ export default defineContentScript({
       return;
     }
 
-    console.log("[ai-chat-queue] extension loaded");
+    console.log("[ai-chat-queue] extension loaded", {
+      deliveryChecks: "transcript-v4",
+    });
 
     const generationState = provider.createGenerationState(document);
     const composer = provider.createComposer(document);
@@ -125,7 +126,10 @@ export default defineContentScript({
     });
 
     const markNativeTurnStart = () => {
-      if (composer.readMessage().trim().length > 0) {
+      if (
+        composer.readMessage().trim().length > 0 ||
+        composer.hasAttachments?.()
+      ) {
         scopeLineage.start(queueScope);
       }
     };
@@ -162,6 +166,7 @@ export default defineContentScript({
           const targetScope = provider.getQueueScope(targetUrl, document);
 
           if (targetScope !== getCurrentQueueScope(provider)) {
+            composer.cancelPendingSend?.();
             scopeLineage.markExplicitNavigation(targetScope);
           }
         }
@@ -174,11 +179,13 @@ export default defineContentScript({
         control?.getAttribute("aria-label") ?? control?.getAttribute("title");
 
       if (label?.toLowerCase().includes("new chat")) {
+        composer.cancelPendingSend?.();
         scopeLineage.markExplicitNavigation();
       }
     };
 
     const onHistoryNavigation = () => {
+      composer.cancelPendingSend?.();
       scopeLineage.markExplicitNavigation();
     };
 
@@ -204,11 +211,33 @@ export default defineContentScript({
       composer,
       queue,
     });
+    let active = true;
     const drainer = new QueueDrainer({
       queue,
-      sender: composer,
+      sender: {
+        acknowledge: (content, evidence) =>
+          composer.acknowledge?.(content, evidence) === true,
+        forgetSend: (content) => composer.forgetSend?.(content),
+        send(content, _canSend, recordAttempt) {
+          const scopeAtStart = queueScope;
+          return composer.send(
+            content,
+            () =>
+              active &&
+              scopeAtStart === queueScope &&
+              isCurrentConversation() &&
+              settings.autoSend &&
+              !isQueuePaused() &&
+              ["available", "unavailable"].includes(generationState.getState()),
+            recordAttempt,
+          );
+        },
+      },
+      persistAttempt: () => queueStorage.flushBeforeSend(),
       onSendStart(content) {
+        scopeLineage.start(queueScope);
         stagedComposerContent = content;
+        refreshQueueUi();
       },
     });
 
@@ -325,6 +354,7 @@ export default defineContentScript({
     };
     const isQueuePaused = () => settings.paused || draftBlocked;
     const drainIfReady = () => {
+      drainer.reconcile();
       const state = generationState.getState();
 
       if (
@@ -340,9 +370,12 @@ export default defineContentScript({
     const syncDraftGuard = () => {
       const content = composer.readMessage();
       const hasDraft =
-        content.trim().length > 0 &&
-        (stagedComposerContent === null ||
-          !hasSameMessageContent(content, stagedComposerContent));
+        composer.hasAttachments?.() === true ||
+        (content.trim().length > 0 &&
+          // While a queued message is staged, non-trusted editor reconciliation
+          // still belongs to the extension. A trusted user edit clears the
+          // staged marker in onComposerInput and resumes draft protection.
+          stagedComposerContent === null);
 
       if (hasDraft === draftBlocked) {
         return;
@@ -358,6 +391,7 @@ export default defineContentScript({
         // action or an observed active turn decides when draining is safe.
         drainer.resume({ arm: false });
         console.log("[ai-chat-queue] queue resumed after draft cleared");
+        queueMicrotask(drainIfReady);
       }
 
       refreshQueueUi();
@@ -369,7 +403,10 @@ export default defineContentScript({
       }
 
       // Only user edits take ownership of text staged by the drainer.
-      if (event.isTrusted) stagedComposerContent = null;
+      if (event.isTrusted) {
+        stagedComposerContent = null;
+        composer.cancelPendingSend?.();
+      }
       syncDraftGuard();
     };
 
@@ -378,14 +415,27 @@ export default defineContentScript({
     document.addEventListener("compositionend", onComposerInput, true);
 
     const stopQueueSubscription = queue.subscribe((event) => {
+      if (
+        event.type === "removed" ||
+        event.type === "edited" ||
+        event.type === "cleared" ||
+        (event.type === "status-changed" &&
+          ["sent", "pending"].includes(event.item.status))
+      ) {
+        drainer.reconcile();
+      }
+      // A fast response may finish while send acknowledgment is still in
+      // flight. Recheck readiness after the drainer releases its claim.
+      if (event.type === "status-changed" && event.item.status === "sent") {
+        queueMicrotask(drainIfReady);
+        return;
+      }
       if (event.type !== "queued") {
         return;
       }
 
-      // This callback runs synchronously inside enqueue(), before queueDraft()
-      // clears the composer. An enabled send button therefore distinguishes a
-      // genuinely idle composer from a busy composer whose stop/pause selector
-      // was missed and is only reported as unavailable.
+      // Only an observed active turn can arm automatic draining. A disabled
+      // send control alone says nothing about whether a turn has completed.
       const stateWhenQueued = generationState.getState();
 
       // Wait until the queue action clears the submitted draft from the
@@ -398,26 +448,19 @@ export default defineContentScript({
           stateWhenQueued === "awaiting"
         ) {
           drainer.markGenerating();
-          return;
-        }
-
-        if (stateWhenQueued === "unavailable") {
-          // Stage the message while the native send control is unavailable.
-          // When ChatGPT enables it after the active turn, the state observer
-          // retries submission. This fallback keeps selector drift from
-          // permanently stranding queued messages.
-          drainer.markGenerating();
-          void drainer.drainNext();
+          refreshQueueUi();
           return;
         }
 
         drainer.disarm();
+        refreshQueueUi();
       });
     });
 
     const stopQueueAction = queueAction.start(document);
     const stopObserving = generationState.observeState((state) => {
       console.log("[ai-chat-queue] ChatGPT state changed", { state });
+      drainer.reconcile();
 
       if (state === "generating" || state === "awaiting") {
         scopeLineage.observeUnfinishedTurn(queueScope);
@@ -434,6 +477,7 @@ export default defineContentScript({
         // phase; reaching available/unavailable submits the next message.
         void drainer.drainNext();
       }
+      refreshQueueUi();
     });
 
     await waitForPageHydration();
@@ -444,7 +488,7 @@ export default defineContentScript({
       position: "inline",
       anchor: composerContainerSelector,
       append(anchor, shadowHost) {
-        placeQueueButton(anchor, shadowHost);
+        placeQueueButton(composer.getContainer?.() ?? anchor, shadowHost);
       },
       inheritStyles: true,
       isolateEvents: true,
@@ -455,7 +499,10 @@ export default defineContentScript({
         const renderButton = () => {
           root.render(
             createElement(QueueDraftButton, {
-              disabled: !draftBlocked,
+              disabled:
+                !draftBlocked ||
+                composer.hasAttachments?.() === true ||
+                !composer.readMessage().trim(),
               onQueue() {
                 queueAction.queueDraft();
               },
@@ -483,7 +530,7 @@ export default defineContentScript({
       position: "inline",
       anchor: composerContainerSelector,
       append(anchor, shadowHost) {
-        appendPanelHost(anchor, shadowHost);
+        appendPanelHost(composer.getContainer?.() ?? anchor, shadowHost);
       },
       inheritStyles: true,
       isolateEvents: true,
@@ -508,7 +555,10 @@ export default defineContentScript({
               state,
               exitingItem,
               initialCollapsed: preferences.collapsed,
-              paused: isQueuePaused(),
+              paused:
+                isQueuePaused() ||
+                drainer.isWaitingForTurn() ||
+                state.counts.failed > 0,
               draftBlocked,
               onCollapsedChange(collapsed) {
                 preferences = { ...preferences, collapsed };
@@ -582,11 +632,15 @@ export default defineContentScript({
     let panelMountAnchor: Element | null = null;
     const ensureQueueUi = () => {
       isCurrentConversation();
+      drainer.reconcile();
       // React can clear or replace the editor without dispatching input.
       syncDraftGuard();
+      refreshQueueButtonUi();
       syncQueueTheme(provider, buttonUi.shadowHost);
       syncQueueTheme(provider, panelUi.shadowHost);
-      const buttonAnchor = document.querySelector(composerContainerSelector);
+      const buttonAnchor = composer.getContainer
+        ? composer.getContainer()
+        : document.querySelector(composerContainerSelector);
       const panelAnchor = buttonAnchor;
 
       if (buttonAnchor) {
@@ -627,7 +681,9 @@ export default defineContentScript({
     const resizeObserver = new ResizeObserver(scheduleLayout);
     let observedAnchor: Element | null = null;
     const uiObserver = new MutationObserver(() => {
-      const anchor = document.querySelector(composerContainerSelector);
+      const anchor = composer.getContainer
+        ? composer.getContainer()
+        : document.querySelector(composerContainerSelector);
       if (anchor !== observedAnchor) {
         resizeObserver.disconnect();
         if (anchor) resizeObserver.observe(anchor);
@@ -639,7 +695,17 @@ export default defineContentScript({
     document.addEventListener("scroll", scheduleLayout, true);
     window.visualViewport?.addEventListener("resize", scheduleLayout);
     window.visualViewport?.addEventListener("scroll", scheduleLayout);
-    uiObserver.observe(document.body, { childList: true, subtree: true });
+    uiObserver.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: [
+        "data-visible-attachments",
+        "hidden",
+        "aria-hidden",
+        "contenteditable",
+      ],
+    });
     const themeObserver = new MutationObserver(() => {
       syncQueueTheme(provider, buttonUi.shadowHost);
       syncQueueTheme(provider, panelUi.shadowHost);
@@ -651,6 +717,8 @@ export default defineContentScript({
     ensureQueueUi();
 
     ctx.onInvalidated(() => {
+      active = false;
+      composer.cancelPendingSend?.();
       uiObserver.disconnect();
       resizeObserver.disconnect();
       cancelAnimationFrame(layoutFrame);

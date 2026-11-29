@@ -1,3 +1,5 @@
+import type { SendAttemptEvidence } from "../message-sender";
+
 export type QueueItemStatus = "pending" | "sending" | "sent" | "failed";
 
 export interface QueueItem {
@@ -5,6 +7,7 @@ export interface QueueItem {
   readonly content: string;
   readonly createdAt: number;
   readonly status: QueueItemStatus;
+  readonly sendEvidence?: SendAttemptEvidence;
 }
 
 export interface QueueState {

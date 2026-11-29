@@ -160,4 +160,11 @@ describe("detectGenerationState", () => {
 
     expect(detectGenerationState(root)).toBe("unknown");
   });
+  it("does not treat a busy Dictate control as an assistant response", () => {
+    const root = createRoot({
+      '[aria-busy="true"]': createElement(),
+      [CHATGPT_SELECTORS.composer[0]]: createElement(),
+    });
+    expect(detectGenerationState(root)).toBe("unavailable");
+  });
 });

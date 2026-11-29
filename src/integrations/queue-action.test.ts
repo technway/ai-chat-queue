@@ -246,4 +246,21 @@ describe("QueueActionIntegration", () => {
       expect(event.preventDefault).not.toHaveBeenCalled();
     });
   });
+  it.each(["", "Text with attachment"])(
+    "leaves attachment draft %j intact",
+    (text) => {
+      const composer = {
+        isComposerTarget: () => true,
+        hasAttachments: () => true,
+        readMessage: () => text,
+        clearMessage: vi.fn(),
+        focusMessage: vi.fn(),
+      };
+      const queue = { enqueue: vi.fn() };
+      const action = new QueueActionIntegration({ composer, queue });
+      expect(action.queueDraft()).toBe("ignored");
+      expect(queue.enqueue).not.toHaveBeenCalled();
+      expect(composer.clearMessage).not.toHaveBeenCalled();
+    },
+  );
 });

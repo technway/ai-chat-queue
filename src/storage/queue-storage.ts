@@ -81,8 +81,24 @@ function parseItem(value: unknown, ids: Set<string>): QueueItem | undefined {
     id,
     content,
     createdAt,
-    // A reload interrupts the previous send attempt, so it is safe to retry.
-    status: status === "sending" ? "pending" : status,
+    ...(isRecord(value.sendEvidence) &&
+    Number.isSafeInteger(value.sendEvidence.matchingMessages) &&
+    (value.sendEvidence.matchingMessages as number) >= 0 &&
+    typeof value.sendEvidence.conversationUrl === "string" &&
+    URL.canParse(value.sendEvidence.conversationUrl)
+      ? {
+          sendEvidence: {
+            matchingMessages: value.sendEvidence.matchingMessages as number,
+            conversationUrl: value.sendEvidence.conversationUrl,
+            ...(typeof value.sendEvidence.matcherVersion === "string"
+              ? { matcherVersion: value.sendEvidence.matcherVersion }
+              : {}),
+          },
+        }
+      : {}),
+    // A reload can interrupt acknowledgment after the page accepted the send.
+    // Keep it for review instead of risking a duplicate submission.
+    status: status === "sending" ? "failed" : status,
   };
 }
 
@@ -261,6 +277,7 @@ export function createQueueStorageForScope(
 
 export class QueueStorage {
   private writes = Promise.resolve();
+  private lastWriteError: unknown;
 
   constructor(
     private readonly item: QueueStorageItem = createProviderStorageItem(
@@ -304,10 +321,17 @@ export class QueueStorage {
     this.writes = this.writes.then(async () => {
       try {
         await this.item.setValue(value);
+        this.lastWriteError = undefined;
       } catch (error) {
+        this.lastWriteError = error;
         console.error("[ai-chat-queue] queue storage write failed", { error });
       }
     });
+  }
+
+  async flushBeforeSend(): Promise<void> {
+    await this.writes;
+    if (this.lastWriteError) throw this.lastWriteError;
   }
 
   async flush(): Promise<void> {

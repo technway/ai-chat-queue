@@ -155,6 +155,7 @@
         }
 
         const message = document.createElement("li");
+        message.dataset.messageAuthorRole = "user";
         message.textContent = content;
         sentMessages.append(message);
         composer.textContent = "";

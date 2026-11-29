@@ -1,8 +1,35 @@
-import { hasSameMessageContent } from "../../message-content";
+import {
+  hasSameMessageContent,
+  normalizeMessageContent,
+} from "../../message-content";
+import type {
+  MessageSendResult,
+  RecordSendAttempt,
+  SendAttemptEvidence,
+} from "../../message-sender";
+import { composerForm, findComposer, hasAttachments, isVisible } from "./dom";
+import { detectGenerationState } from "./generation-state";
 import { CHATGPT_SELECTORS } from "./selectors";
 
 type ComposerRoot = Pick<ParentNode, "querySelectorAll">;
 type SettleDom = () => Promise<void>;
+interface SendAttempt {
+  readonly content: string;
+  readonly url: string | undefined;
+  readonly editor: Element;
+  readonly matchingCount: number;
+  startedTurn: boolean;
+  canceled: boolean;
+  timedOut: boolean;
+  stagedAtTimeout: boolean;
+}
+
+const USER_MESSAGES = '[data-message-author-role="user"]';
+
+// ChatGPT's controlled rich-text editor can reconcile a programmatic input
+// over more than one animation frame. Give it a small bounded window to settle
+// without making automatic sends wait noticeably when the editor is healthy.
+const COMPOSER_SETTLE_ATTEMPTS = 3;
 
 function settleDom(): Promise<void> {
   return new Promise((resolve) => {
@@ -33,44 +60,6 @@ function matchesAny(element: Element, selectors: readonly string[]): boolean {
   return false;
 }
 
-function isVisible(element: Element): boolean {
-  if ("hidden" in element && element.hidden) {
-    return false;
-  }
-
-  try {
-    if (element.getAttribute("aria-hidden") === "true") {
-      return false;
-    }
-  } catch {
-    // Continue with the remaining visibility checks.
-  }
-
-  try {
-    if (element.closest('[hidden], [aria-hidden="true"]')) {
-      return false;
-    }
-  } catch {
-    // Continue when ancestor visibility cannot be inspected.
-  }
-
-  try {
-    const style = element.ownerDocument?.defaultView?.getComputedStyle(element);
-
-    if (
-      style?.display === "none" ||
-      style?.visibility === "hidden" ||
-      style?.visibility === "collapse"
-    ) {
-      return false;
-    }
-  } catch {
-    // Attribute checks are sufficient when computed styles are unavailable.
-  }
-
-  return true;
-}
-
 function isDisabled(element: Element): boolean {
   return (
     ("disabled" in element && element.disabled === true) ||
@@ -81,7 +70,11 @@ function isDisabled(element: Element): boolean {
 function isVoiceButton(element: Element): boolean {
   const label = element.getAttribute("aria-label")?.toLowerCase() ?? "";
 
-  if (label.includes("voice") || label.includes("dictation")) {
+  if (
+    /\b(voice|dictation|stop|pause|cancel|approve|allow|continue)\b|follow up/.test(
+      label,
+    )
+  ) {
     return true;
   }
 
@@ -98,6 +91,19 @@ function isVoiceButton(element: Element): boolean {
 function readComposer(composer: Element): string {
   if ("value" in composer && typeof composer.value === "string") {
     return composer.value;
+  }
+
+  if (composer.hasAttribute?.("data-composer-markdown")) {
+    // innerText inserts layout-dependent blank lines between <p> elements.
+    // Serialize editor blocks instead, retaining explicit empty paragraphs.
+    const readNode = (node: Node): string => {
+      if (node.nodeName === "BR") return "\n";
+      if (node.nodeType === 3) return node.textContent ?? "";
+      const children = Array.from(node.childNodes);
+      if (children.length === 1 && children[0]?.nodeName === "BR") return "";
+      return children.map(readNode).join("");
+    };
+    return Array.from(composer.childNodes).map(readNode).join("\n");
   }
 
   if ("innerText" in composer && typeof composer.innerText === "string") {
@@ -121,7 +127,19 @@ function writeComposer(composer: Element, content: string): void {
       composer.value = content;
     }
   } else {
-    composer.textContent = content;
+    const doc = composer.ownerDocument;
+    if (doc && composer.hasAttribute("data-composer-markdown")) {
+      // Preserve ProseMirror's block structure, including empty paragraphs.
+      const paragraphs = content.split(/\r\n|\r|\n/).map((line) => {
+        const paragraph = doc.createElement("p");
+        if (line) paragraph.textContent = line;
+        else paragraph.append(doc.createElement("br"));
+        return paragraph;
+      });
+      composer.replaceChildren(...paragraphs);
+    } else {
+      composer.textContent = content;
+    }
   }
 
   const view = composer.ownerDocument?.defaultView;
@@ -145,19 +163,44 @@ function writeComposer(composer: Element, content: string): void {
 }
 
 export class ChatGptComposerAdapter {
+  private readonly attempts = new Set<SendAttempt>();
+
   constructor(
     private readonly root: ComposerRoot,
     private readonly waitForDom: SettleDom = settleDom,
+    private readonly isSameConversation: (
+      previous: string,
+      next: string,
+    ) => boolean = (previous, next) => previous === next,
   ) {}
 
   isComposerTarget(target: EventTarget | null): boolean {
     const element = asElement(target);
-    return element ? matchesAny(element, CHATGPT_SELECTORS.composer) : false;
+    if (!element || !matchesAny(element, CHATGPT_SELECTORS.composer))
+      return false;
+    const active = this.findComposer();
+    return !active || element === active || active.contains?.(element) === true;
   }
 
   isSendButtonTarget(target: EventTarget | null): boolean {
     const element = asElement(target);
-    return element ? matchesAny(element, CHATGPT_SELECTORS.sendButton) : false;
+    if (!element || !matchesAny(element, CHATGPT_SELECTORS.sendButton))
+      return false;
+    const form = composerForm(this.findComposer());
+    return !form || element.closest("form") === form;
+  }
+
+  hasAttachments(): boolean {
+    return hasAttachments(this.findComposer());
+  }
+
+  getContainer(): Element | null {
+    const editor = this.findComposer();
+    return (
+      composerForm(editor) ??
+      editor?.closest?.(CHATGPT_SELECTORS.composerContainer.join(",")) ??
+      null
+    );
   }
 
   readMessage(): string {
@@ -197,13 +240,22 @@ export class ChatGptComposerAdapter {
     }
   }
 
-  async send(content: string): Promise<"sent" | "deferred" | "staged"> {
+  async send(
+    content: string,
+    canSend: () => boolean = () => true,
+    recordAttempt?: RecordSendAttempt,
+  ): Promise<MessageSendResult> {
+    if (!canSend() || this.isTurnBlocked()) return "deferred";
     const composer = this.findComposer();
 
     if (!composer) {
       throw new Error("ChatGPT composer is unavailable");
     }
 
+    if (hasAttachments(composer)) return "deferred";
+    const initialUrl = composer.ownerDocument?.location?.href;
+    const prior = this.findAttempt(content);
+    if (prior) return this.acknowledge(content) ? "sent" : "uncertain";
     const existingContent = readComposer(composer);
     const hasUserDraft =
       existingContent.trim().length > 0 &&
@@ -221,15 +273,28 @@ export class ChatGptComposerAdapter {
       this.writeMessage(composer, content);
     }
 
-    await this.waitForDom();
+    let activeComposer: Element | null = null;
+    let activeContent = "";
 
-    const activeComposer = this.findComposer();
+    for (let attempt = 0; attempt < COMPOSER_SETTLE_ATTEMPTS; attempt += 1) {
+      await this.waitForDom();
+
+      activeComposer = this.findComposer();
+
+      if (!activeComposer) {
+        continue;
+      }
+
+      activeContent = readComposer(activeComposer);
+
+      if (hasSameMessageContent(activeContent, content)) {
+        break;
+      }
+    }
 
     if (!activeComposer) {
       throw new Error("ChatGPT composer disappeared before sending");
     }
-
-    const activeContent = readComposer(activeComposer);
 
     if (!hasSameMessageContent(activeContent, content)) {
       console.log("[ai-chat-queue] automatic send deferred", {
@@ -240,61 +305,220 @@ export class ChatGptComposerAdapter {
       return "deferred";
     }
 
-    const sendButton = this.findEnabledSendButton();
+    // Never cross a navigation/remount boundary during an asynchronous stage.
+    if (
+      activeComposer !== composer ||
+      hasAttachments(activeComposer) ||
+      composer.ownerDocument?.location?.href !== initialUrl ||
+      !canSend() ||
+      this.isTurnBlocked()
+    )
+      return "deferred";
+
+    let sendButton = this.findEnabledSendButton(activeComposer);
 
     if (!sendButton) {
       // React enables the button later. Keep the exact queued text for retry.
       return "staged";
     }
 
-    sendButton.click();
-    await this.waitForDom();
-
-    // HTMLElement.click() only confirms that an event was dispatched. The
-    // live page may ignore it when its controlled editor has not accepted the
-    // staged text yet. Do not remove the queue item until ChatGPT consumes or
-    // replaces that exact draft.
-    const composerAfterClick = this.findComposer();
-
-    if (
-      !composerAfterClick ||
-      hasSameMessageContent(readComposer(composerAfterClick), content)
-    ) {
-      console.log("[ai-chat-queue] automatic send not confirmed", {
-        length: content.length,
+    const attempt: SendAttempt = {
+      content,
+      url: initialUrl,
+      editor: composer,
+      matchingCount: this.countMatchingMessages(content),
+      startedTurn: false,
+      canceled: false,
+      timedOut: false,
+      stagedAtTimeout: false,
+    };
+    // Retain evidence after a timeout so a late acceptance can settle the
+    // queue without dispatching another click.
+    if (recordAttempt) {
+      await recordAttempt({
+        matchingMessages: attempt.matchingCount,
+        conversationUrl: initialUrl ?? "",
+        matcherVersion: "rendered-text-v2",
       });
-      return "staged";
+      // Persisting the receipt can span a navigation, pause, or user edit.
+      if (
+        !canSend() ||
+        this.isTurnBlocked() ||
+        this.findComposer() !== composer ||
+        composer.ownerDocument?.location?.href !== initialUrl ||
+        hasAttachments(composer) ||
+        !hasSameMessageContent(readComposer(composer), content) ||
+        isDisabled(sendButton) ||
+        !isVisible(sendButton)
+      )
+        return "deferred";
+      sendButton = this.findEnabledSendButton(composer);
+      if (!sendButton) return "staged";
     }
+    this.attempts.add(attempt);
+    sendButton.click();
+    for (let frame = 0; frame < 120; frame += 1) {
+      await this.waitForDom();
+      if (!this.isAttemptCurrent(attempt)) break;
+      if (this.acknowledge(content)) return "sent";
+    }
+    attempt.timedOut = true;
+    attempt.stagedAtTimeout = hasSameMessageContent(
+      readComposer(attempt.editor),
+      content,
+    );
+    return "uncertain";
+  }
 
-    return "sent";
+  acknowledge(content: string, evidence?: SendAttemptEvidence): boolean {
+    const currentUrl = this.findComposer()?.ownerDocument?.location?.href;
+    if (
+      evidence &&
+      (evidence.matcherVersion === undefined ||
+        evidence.matcherVersion === "rendered-text-v2") &&
+      currentUrl &&
+      this.isSameConversation(evidence.conversationUrl, currentUrl) &&
+      this.countMatchingMessages(
+        content,
+        evidence.matcherVersion === undefined,
+      ) > evidence.matchingMessages
+    )
+      return true;
+    const attempt = this.findAttempt(content);
+    if (!attempt || attempt.canceled || !this.isAttemptCurrent(attempt))
+      return false;
+    const transcriptAccepted =
+      this.countMatchingMessages(content) > attempt.matchingCount;
+    const state = detectGenerationState(this.root);
+    attempt.startedTurn ||= state === "generating" || state === "awaiting";
+    // When the legacy author-role attribute is unavailable, use turn evidence.
+    // Require both a newly active turn and consumption of the exact editor we
+    // submitted. A cleared editor on its own is never acknowledgment.
+    const turnAccepted =
+      attempt.startedTurn &&
+      (!attempt.timedOut || attempt.stagedAtTimeout) &&
+      this.findComposer() === attempt.editor &&
+      readComposer(attempt.editor).trim() === "" &&
+      !hasAttachments(attempt.editor);
+    if (!transcriptAccepted && !turnAccepted) return false;
+    this.attempts.delete(attempt);
+    return true;
+  }
+
+  forgetSend(content: string): void {
+    for (const attempt of this.attempts) {
+      if (attempt.content === content) this.attempts.delete(attempt);
+    }
+  }
+
+  cancelPendingSend(): void {
+    for (const attempt of this.attempts) attempt.canceled = true;
+  }
+
+  private findAttempt(content: string): SendAttempt | undefined {
+    return Array.from(this.attempts).find(
+      (attempt) =>
+        !attempt.canceled &&
+        attempt.content === content &&
+        this.isAttemptCurrent(attempt),
+    );
+  }
+
+  private isAttemptCurrent(attempt: SendAttempt): boolean {
+    const currentUrl = attempt.editor.ownerDocument?.location?.href;
+    return (
+      attempt.url === currentUrl ||
+      (!!attempt.url &&
+        !!currentUrl &&
+        this.isSameConversation(attempt.url, currentUrl))
+    );
+  }
+
+  private countMatchingMessages(content: string, legacy = false): number {
+    const matches: Element[] = [];
+    const selector = legacy
+      ? "main p, main pre, main div, main span, main li"
+      : "p, pre, div, span, li";
+    // Transcript layout whitespace is not part of delivery identity. Keep
+    // this tolerant comparison separate from strict editor/draft comparisons.
+    const normalize = (text: string) =>
+      normalizeMessageContent(text).replace(/\s+/gu, " ").trim();
+    const expected = normalize(content);
+    const letters = expected.replace(/\s/gu, "");
+    // Prefer semantic user-message markers. The updated signed-in transcript
+    // can omit them, so also recognize exact rendered text outside controls.
+    // Count nested wrappers as one occurrence and snapshot the count before
+    // clicking; existing identical messages never confirm a new submission.
+    const candidates = [
+      ...this.root.querySelectorAll(USER_MESSAGES),
+      ...this.root.querySelectorAll(selector),
+    ];
+    for (const element of candidates) {
+      const raw = element.textContent ?? readComposer(element);
+      if (
+        legacy &&
+        !hasSameMessageContent(
+          (content.includes("\n") ? readComposer(element) : raw).trim(),
+          content.trim(),
+        )
+      )
+        continue;
+      if (!legacy && normalize(raw) !== expected) {
+        // Block elements may omit separators from textContent. Only measure
+        // rendered text for plausible matches, rather than forcing layout for
+        // every node in a long conversation.
+        if (
+          normalize(raw).replace(/\s/gu, "") !== letters ||
+          normalize(readComposer(element)) !== expected
+        )
+          continue;
+      }
+      if (
+        element.closest?.(
+          'form, nav, aside, header, footer, [role="navigation"], [role="menu"], [role="dialog"], button, a, [contenteditable], [data-message-author-role="assistant"], [data-markdown-copy="exclude"], ai-chat-queue, ai-chat-queue-button',
+        )
+      )
+        continue;
+      if (
+        element.querySelector?.(
+          "form, [contenteditable], ai-chat-queue, ai-chat-queue-button",
+        )
+      )
+        continue;
+      if (!isVisible(element)) continue;
+      if (
+        matches.some(
+          (match) =>
+            match === element ||
+            match.contains?.(element) ||
+            element.contains?.(match),
+        )
+      )
+        continue;
+      matches.push(element);
+    }
+    return matches.length;
+  }
+
+  private isTurnBlocked(): boolean {
+    return ["generating", "awaiting", "error"].includes(
+      detectGenerationState(this.root),
+    );
   }
 
   private findComposer(): Element | null {
-    for (const selector of CHATGPT_SELECTORS.composer) {
-      try {
-        const composers = this.root.querySelectorAll(selector);
-
-        for (const composer of composers) {
-          if (isVisible(composer)) {
-            return composer;
-          }
-        }
-      } catch {
-        // Try the remaining selector fallbacks.
-      }
-    }
-
-    return null;
+    return findComposer(this.root);
   }
 
   private writeMessage(composer: Element, content: string): void {
     writeComposer(composer, content);
   }
 
-  private findEnabledSendButton(): HTMLElement | null {
+  private findEnabledSendButton(composer: Element): HTMLElement | null {
+    const root = composerForm(composer) ?? this.root;
     for (const selector of CHATGPT_SELECTORS.sendButton) {
       try {
-        const buttons = this.root.querySelectorAll(selector);
+        const buttons = root.querySelectorAll(selector);
 
         for (const button of buttons) {
           if (

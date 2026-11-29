@@ -5,6 +5,7 @@ export type GenerationState =
   | "generating"
   | "awaiting"
   | "unavailable"
+  | "error"
   | "unknown";
 
 export type ProviderTheme = "light" | "dark";
@@ -17,6 +18,8 @@ export interface ProviderGenerationAdapter {
 export interface ProviderComposerAdapter extends MessageSender {
   isComposerTarget(target: EventTarget | null): boolean;
   isSendButtonTarget(target: EventTarget | null): boolean;
+  getContainer?(): Element | null;
+  hasAttachments?(): boolean;
   readMessage(): string;
   clearMessage(): void;
   focusMessage(): void;
@@ -24,6 +27,7 @@ export interface ProviderComposerAdapter extends MessageSender {
 
 export type ProviderComposerPort = Pick<
   ProviderComposerAdapter,
+  | "hasAttachments"
   | "isComposerTarget"
   | "isSendButtonTarget"
   | "readMessage"

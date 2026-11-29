@@ -5,7 +5,11 @@ export type QueueActionResult = "queued" | "ignored" | "failed";
 
 export type QueueActionComposerPort = Pick<
   ProviderComposerPort,
-  "isComposerTarget" | "readMessage" | "clearMessage" | "focusMessage"
+  | "hasAttachments"
+  | "isComposerTarget"
+  | "readMessage"
+  | "clearMessage"
+  | "focusMessage"
 >;
 
 export interface QueueActionOptions {
@@ -61,6 +65,7 @@ export class QueueActionIntegration {
   }
 
   queueDraft(): QueueActionResult {
+    if (this.composer.hasAttachments?.()) return "ignored";
     const content = this.composer.readMessage();
 
     if (content.trim().length === 0) {

@@ -3,65 +3,12 @@ import { CHATGPT_SELECTORS } from "./selectors";
 
 export type { GenerationState } from "../../providers/provider";
 
-type QueryRoot = Pick<ParentNode, "querySelectorAll">;
-
-function queryFirstVisible(
-  root: QueryRoot,
-  selectors: readonly string[],
-): Element | null {
-  for (const selector of selectors) {
-    try {
-      const elements = root.querySelectorAll(selector);
-
-      for (const element of elements) {
-        if (isVisible(element)) {
-          return element;
-        }
-      }
-    } catch {
-      // A selector failure should not break the content script.
-    }
-  }
-
-  return null;
-}
-
-function isVisible(element: Element | null): element is Element {
-  if (!element) {
-    return false;
-  }
-
-  if (
-    element.getAttribute("aria-hidden") === "true" ||
-    ("hidden" in element && element.hidden)
-  ) {
-    return false;
-  }
-
-  try {
-    if (element.closest('[hidden], [aria-hidden="true"]')) {
-      return false;
-    }
-  } catch {
-    return false;
-  }
-
-  try {
-    const style = element.ownerDocument?.defaultView?.getComputedStyle(element);
-
-    if (
-      style?.display === "none" ||
-      style?.visibility === "hidden" ||
-      style?.visibility === "collapse"
-    ) {
-      return false;
-    }
-  } catch {
-    // Attribute checks above are still useful if computed styles are unavailable.
-  }
-
-  return true;
-}
+import {
+  composerForm,
+  findComposer,
+  type QueryRoot,
+  queryFirstVisible,
+} from "./dom";
 
 function isDisabled(element: Element): boolean {
   return (
@@ -77,8 +24,13 @@ export function detectGenerationState(
     return "unknown";
   }
 
-  const stopButton = queryFirstVisible(root, CHATGPT_SELECTORS.stopButton);
-  const pauseButton = queryFirstVisible(root, CHATGPT_SELECTORS.pauseButton);
+  const composer = findComposer(root);
+  const controls = composerForm(composer) ?? root;
+  const stopButton = queryFirstVisible(controls, CHATGPT_SELECTORS.stopButton);
+  const pauseButton = queryFirstVisible(
+    controls,
+    CHATGPT_SELECTORS.pauseButton,
+  );
 
   if (stopButton || pauseButton) {
     return "generating";
@@ -92,7 +44,14 @@ export function detectGenerationState(
     return "awaiting";
   }
 
-  const sendButton = queryFirstVisible(root, CHATGPT_SELECTORS.sendButton);
+  if (
+    queryFirstVisible(root, ['[data-testid="conversation-turn-error-message"]'])
+  )
+    return "error";
+  if (queryFirstVisible(controls, ['[role="status"][aria-busy="true"]']))
+    return "generating";
+
+  const sendButton = queryFirstVisible(controls, CHATGPT_SELECTORS.sendButton);
 
   if (sendButton) {
     return isDisabled(sendButton) ? "unavailable" : "available";

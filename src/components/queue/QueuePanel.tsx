@@ -127,14 +127,16 @@ export function QueuePanel({
         <div className="flex items-center">
           <QueueIconButton
             type="button"
-            disabled={draftBlocked}
+            disabled={draftBlocked || state.counts.failed > 0}
             aria-label={paused ? "Resume queue" : "Pause queue"}
             title={
-              draftBlocked
-                ? "Clear or queue your draft before resuming"
-                : paused
-                  ? "Resume queue"
-                  : "Pause queue"
+              state.counts.failed > 0
+                ? "Check the chat, then mark the unconfirmed message as sent or retry it"
+                : draftBlocked
+                  ? "Clear or queue your draft before resuming"
+                  : paused
+                    ? "Resume queue"
+                    : "Pause queue"
             }
             onClick={() => onPausedChange?.(!paused)}
           >
@@ -228,6 +230,11 @@ export function QueuePanel({
               }}
               onEdit={(id, content) => queue.edit(id, content) !== undefined}
               onRemove={(id) => queue.remove(id)}
+              onMarkSent={(id) => queue.markSent(id)}
+              onRetry={(id) => {
+                queue.markPending(id);
+                onPausedChange?.(false);
+              }}
             />
           </Fragment>
         ))}

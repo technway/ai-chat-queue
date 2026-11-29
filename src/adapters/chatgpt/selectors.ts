@@ -1,5 +1,7 @@
 export const CHATGPT_SELECTORS = {
   composerContainer: [
+    "form[data-chatgpt-composer]",
+    "form[data-mobile-composer][data-logged-out]",
     'form[data-type="unified-composer"]',
     "footer.wm-desktop-detailFooter",
     ".wm-app-composerDock",
@@ -11,6 +13,7 @@ export const CHATGPT_SELECTORS = {
     "form:has(#mobile-composer-prompt)",
   ],
   composer: [
+    '[data-composer-markdown][contenteditable="true"][role="textbox"]',
     "#mobile-composer-prompt",
     "textarea.wm-composer-textarea",
     "#prompt-textarea",
@@ -18,6 +21,8 @@ export const CHATGPT_SELECTORS = {
     'div[contenteditable="true"][data-testid="prompt-textarea"]',
   ],
   sendButton: [
+    'button[type="submit"][aria-label="Send"]',
+    "button[data-composer-submit]",
     "#composer-submit-button",
     'button[data-testid="composer-submit-button"]',
     'button[data-testid="send-button"]',
@@ -26,6 +31,8 @@ export const CHATGPT_SELECTORS = {
     'form[data-type="unified-composer"] button.composer-submit-button-color',
   ],
   stopButton: [
+    'button[aria-label="Stop" i]',
+    'button[aria-label^="Stop " i]',
     'button[data-testid="stop-button"]',
     'button[aria-label="Stop streaming"]',
     'button[aria-label="Stop generating"]',
